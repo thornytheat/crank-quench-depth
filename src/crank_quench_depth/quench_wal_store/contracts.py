@@ -20,6 +20,14 @@ class IdempotencyConflictError(LedgerError):
     """Raised when an existing batch_key is re-submitted with a different payload digest."""
 
 
+class RetractedBatchReplayError(LedgerError):
+    """Raised when a batch_key that was retracted is replayed as if it were still live."""
+
+
+class InvalidRollbackTargetError(LedgerError):
+    """Raised when a rollback target is not a strict ancestor of the active state lineage."""
+
+
 @dataclass(frozen=True)
 class QuenchSpecCheckpoint:
     """Versioned checkpoint row in quench_specs capturing model and shard parity state."""

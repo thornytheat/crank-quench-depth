@@ -198,6 +198,25 @@ class CoilShardMergeService:
         self._applied_fragments[fragment.fragment_id] = fragment
         return self.snapshot()
 
+    def preview_merge(self, fragment: ShardFragment) -> MergedShardState:
+        """Return the state that would result from merging ``fragment`` without mutating live accumulators."""
+        if fragment.spec_version != self._active_spec_version:
+            raise ShardFenceError(
+                f"stale shard fragment '{fragment.fragment_id}' version {fragment.spec_version} != active {self._active_spec_version}"
+            )
+        if fragment.fragment_id in self._applied_fragments:
+            return self.snapshot()
+        zones = dict(self._zones)
+        for zone_name in sorted(fragment.zones.keys()):
+            existing = zones.get(zone_name, CoilZoneBucket(coil_zone=zone_name))
+            zones[zone_name] = _merge_buckets(existing, fragment.zones[zone_name])
+        total_active, total_w, total_depth, total_pyro, digest = _build_digest(
+            self._active_spec_version, dict(sorted(zones.items()))
+        )
+        return MergedShardState(
+            self._active_spec_version, dict(sorted(zones.items())), total_active, total_w, total_depth, total_pyro, digest
+        )
+
     def merge_many(self, fragments: Iterable[ShardFragment]) -> MergedShardState:
         """Deterministically merge an iterable of shard fragments ordered by fragment_id."""
         for frag in sorted(fragments, key=lambda f: f.fragment_id):
@@ -218,6 +237,12 @@ class CoilShardMergeService:
             else:
                 self._zones[zone_name] = updated
         return self.snapshot()
+
+    def adopt_state(self, other: "CoilShardMergeService") -> None:
+        """Copy another merger's fence generation and accumulated zones for local retraction work."""
+        self._active_spec_version = other._active_spec_version
+        self._zones = {zone: bucket for zone, bucket in other._zones.items()}
+        self._applied_fragments = dict(other._applied_fragments)
 
     def snapshot(self) -> MergedShardState:
         """Return immutable canonical merged shard state and SHA-256 parity digest."""

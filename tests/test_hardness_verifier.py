@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import statistics
+import time
 import unittest
 
 from crank_quench_depth.hardness_verifier import (
     HardnessVerifierService,
     generate_synthetic_crank_scans,
 )
+from crank_quench_depth.pipeline import QuenchAlignmentEngine
 
 
 class TestHardnessVerifier(unittest.TestCase):
@@ -62,6 +65,54 @@ class TestHardnessVerifier(unittest.TestCase):
         report = HardnessVerifierService().probe_linear_memory(sizes=(40,))
         self.assertTrue(report.passed)
         self.assertEqual(report.max_growth_ratio, 1.0)
+
+    def test_commit_latency_stays_bounded_as_ledger_history_grows(self) -> None:
+        """Live commits must fold incrementally, not replay the whole ledger each time."""
+        cutoff = 1_700_000_500_000
+
+        def tail_latency(batch_count: int) -> float:
+            engine = QuenchAlignmentEngine(db_path=":memory:")
+            samples = []
+            try:
+                for b in range(batch_count):
+                    ver = engine.active_spec_version
+                    recs = generate_synthetic_crank_scans(40, f"HIST-{b}", cutoff, seed=b, spec_version=ver)
+                    t0 = time.perf_counter()
+                    engine.commit_batch(f"h-{b}", recs, cutoff, expected_spec_version=ver, micro_batch_size=20)
+                    samples.append(time.perf_counter() - t0)
+            finally:
+                engine.close()
+            return statistics.mean(samples[-10:])
+
+        short = tail_latency(30)
+        long = tail_latency(120)
+        # Quadratic re-reduction would make the 4x-longer history ~16x slower; linear stays ~1x.
+        self.assertLess(long, short * 4.0 + 0.05)
+
+    def test_large_scan_backlog_retraction_and_rollback_stay_bounded(self) -> None:
+        """Retraction/rollback over a large ledger must remain linear and memory-bounded."""
+        cutoff = 1_700_000_500_000
+        engine = QuenchAlignmentEngine(db_path=":memory:")
+        try:
+            for b in range(40):
+                ver = engine.active_spec_version
+                recs = generate_synthetic_crank_scans(120, f"BIG-{b}", cutoff, seed=b, spec_version=ver)
+                engine.commit_batch(f"big-{b}", recs, cutoff, expected_spec_version=ver, micro_batch_size=30)
+
+            t0 = time.perf_counter()
+            ret = engine.retract_batch("big-20", expected_spec_version=engine.active_spec_version)
+            retract_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(ret["new_spec_version"], 42)
+            self.assertLess(retract_ms, 3000.0)
+
+            t0 = time.perf_counter()
+            rb = engine.rollback_spec(target_version=2, expected_spec_version=engine.active_spec_version)
+            rollback_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(rollback_ms, 3000.0)
+            self.assertEqual(engine.merger_service.snapshot().total_active, 120)
+            self.assertEqual(len(rb["invalidated_batch_keys"]), 38)
+        finally:
+            engine.close()
 
 
 if __name__ == "__main__":

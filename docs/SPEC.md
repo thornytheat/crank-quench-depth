@@ -78,15 +78,17 @@
 
 ### `POST /api/v1/quench/commit`
 - 请求体：`{"batch_key": "...", "cycle_cutoff_ms": 1700000500000, "expected_spec_version": 1, "micro_batch_size": 4, "records": [...]}`
-- 返回：首次提交返回 `201 Created`，相同 `batch_key` 且载荷一致的幂等重放返回 `200 OK`（`idempotent_replay: true`）；版本冲突或幂等载荷冲突返回 `409 Conflict`；字段校验失败返回 `400 Bad Request`。
+- 返回：首次提交返回 `201 Created`，相同 `batch_key` 且载荷一致的幂等重放返回 `200 OK`（`idempotent_replay: true`）；版本冲突或幂等载荷冲突返回 `409 Conflict`；已撤销（`retracted`）批次的 `batch_key` 重放同样返回 `409 Conflict`（`error: RetractedBatchReplayError`，必须改用新 `batch_key`）；字段校验失败返回 `400 Bad Request`。
 
 ### `POST /api/v1/quench/retract`
 - 请求体：`{"batch_key": "...", "expected_spec_version": 2, "note": "..."}`
 - 返回 `200 OK`：包含 `previous_spec_version`、`new_spec_version`、`already_retracted` 与更新后的 `checkpoint`。
+- 语义：撤销在生成新围栏版本的同一次事务内重算并落盘**不含该批次**的模型参数与分片摘要，并将该批次全部裂纹隔离单置为 `superseded`；因此撤回后的权重、层深摘要与活跃告警与从未提交该批次时的洁净基线一致。
 
 ### `POST /api/v1/quench/rollback`
 - 请求体：`{"target_version": 1, "expected_spec_version": 2, "reason": "..."}`
 - 返回 `200 OK`：包含 `rolled_back_from`、`restored_from_version`、`new_spec_version`、`invalidated_batch_keys` 与恢复后的 `checkpoint`。
+- 约束：`target_version` 必须是当前有效血统上的**严格祖先**检查点，且其存储状态与"仅存活批次"重放结果一致；自我回滚、未来版本、已被回滚丢弃的分支以及受已撤销批次污染的检查点均返回 `409 Conflict`（`error: InvalidRollbackTargetError`）。回滚后仅保留仍归属存活已提交批次的裂纹隔离单。
 
 ## 4. CLI 子命令规范
 

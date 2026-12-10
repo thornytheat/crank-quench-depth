@@ -46,9 +46,10 @@ journal_scan_in
 
 ### 3.5 SQLite WAL 检查点账本与单调版本围栏
 `quench_wal_store` 启用 `journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON` 与 `busy_timeout=5000`，所有写操作均在 `BEGIN IMMEDIATE` 显式事务中先核对 `expected_spec_version` 再提交：
-- 相同 `batch_key` 且载荷 SHA-256 一致时直接幂等返回历史回执；载荷不一致则抛出冲突错误。
-- 回滚至历史检查点 `target_version` 时，不复用旧版本号，而是分配严格单调递增的新围栏版本 `new_spec_version = max_ver + 1`，并将受影响的提交与隔离单标记失效。
-- 编排层随即将 `new_spec_version` 同步至 `coil_shard_merge`、`inductor_grad_acc`（同时清空未提交梯度缓存）与 `crack_risk_gate`，阻断任何携带旧版本号的滞留分片或梯度继续写入。
+- 相同 `batch_key` 且载荷 SHA-256 一致时直接幂等返回历史回执；载荷不一致则抛出冲突错误；已撤销批次的 `batch_key` 重放被拒绝（`RetractedBatchReplayError`），不得以旧版本号伪装成功。
+- 回滚至历史检查点 `target_version` 时，不复用旧版本号，而是分配严格单调递增的新围栏版本 `new_spec_version = max_ver + 1`，并将受影响的提交标记失效。目标必须是当前**有效血统**上的严格祖先（回滚检查点的有效祖先为其恢复目标而非被丢弃分支），且其存储状态须与"仅存活批次"重放一致，否则拒绝（`InvalidRollbackTargetError`）；自我、未来、丢弃分支与被撤销批次污染的检查点均不可作目标。
+- 撤销与回滚在落盘新检查点的同一事务内写入**重算后的洁净模型与分片摘要**（撤销时基于最近洁净锚点仅重放其后存活批次，避免 O(n²) 全量重放），并按存活已提交批次精确刷新 `crack_holds`：撤销批次及被丢弃分支的隔离单置为 `superseded`，使淬硬层深权重与裂纹告警同步回归洁净基线。
+- 编排层随即将 `new_spec_version` 同步至 `coil_shard_merge`、`inductor_grad_acc`（同时清空未提交梯度缓存）与 `crack_risk_gate`，阻断任何携带旧版本号的滞留分片或梯度继续写入。正常提交仅在实时状态上增量折叠新分片（O(1) 摊还），不再全量重放账本，保障海量扫描回退下的时延与峰值内存上限。
 
 ## 4. 二期演进预留点
 

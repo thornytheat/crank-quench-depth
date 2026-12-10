@@ -15,8 +15,10 @@ from crank_quench_depth.journal_scan_in.contracts import ScanIntakeError
 from crank_quench_depth.pipeline import QuenchAlignmentEngine
 from crank_quench_depth.quench_wal_store.contracts import (
     IdempotencyConflictError,
+    InvalidRollbackTargetError,
     LedgerError,
     OptimisticLockError,
+    RetractedBatchReplayError,
 )
 
 ROUTE_TABLE: Tuple[Dict[str, str], ...] = (
@@ -28,7 +30,15 @@ ROUTE_TABLE: Tuple[Dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/quench/rollback", "summary": "Roll back active spec version and fence accumulators"},
 )
 
-CONFLICT_ERRORS = (OptimisticLockError, IdempotencyConflictError, StaleSpecVersionError, GateSpecVersionError, ShardFenceError)
+CONFLICT_ERRORS = (
+    OptimisticLockError,
+    IdempotencyConflictError,
+    RetractedBatchReplayError,
+    InvalidRollbackTargetError,
+    StaleSpecVersionError,
+    GateSpecVersionError,
+    ShardFenceError,
+)
 
 
 class QuenchRequestRouter:

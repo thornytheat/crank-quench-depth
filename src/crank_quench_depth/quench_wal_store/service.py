@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from typing import Dict, Mapping, Sequence, Tuple
+from typing import Dict, Iterator, Mapping, Sequence, Tuple
 
 from crank_quench_depth.coil_shard_merge.contracts import CoilShardDigest
 from crank_quench_depth.crack_risk_gate.contracts import CrackHoldRecord
@@ -13,9 +13,11 @@ from crank_quench_depth.inductor_grad_acc.contracts import InductorModelState
 from crank_quench_depth.quench_wal_store.contracts import (
     CommitRecord,
     IdempotencyConflictError,
+    InvalidRollbackTargetError,
     LedgerError,
     OptimisticLockError,
     QuenchSpecCheckpoint,
+    RetractedBatchReplayError,
     RetractionReceipt,
     RollbackReceipt,
     WalCommitReceipt,
@@ -167,6 +169,10 @@ class QuenchWalStoreService:
         row = self._conn.execute("SELECT * FROM quench_specs WHERE spec_version = ?;", (spec_version,)).fetchone()
         return self._row_to_checkpoint(row) if row is not None else None
 
+    def checkpoint_lineage(self, start_version: int) -> Tuple[int, ...]:
+        """Public effective ancestry (rollback-aware) from ``start_version`` back to the root."""
+        return self._lineage(self._conn.cursor(), start_version)
+
     def list_checkpoints(self) -> Tuple[QuenchSpecCheckpoint, ...]:
         rows = self._conn.execute("SELECT * FROM quench_specs ORDER BY spec_version ASC;").fetchall()
         return tuple(self._row_to_checkpoint(r) for r in rows)
@@ -178,6 +184,33 @@ class QuenchWalStoreService:
             else "SELECT * FROM journal_commits WHERE status = 'committed' ORDER BY spec_version ASC, batch_key ASC;"
         )
         return tuple(self._row_to_commit(r) for r in self._conn.execute(sql).fetchall())
+
+    def get_commit(self, batch_key: str) -> CommitRecord | None:
+        row = self._conn.execute("SELECT * FROM journal_commits WHERE batch_key = ?;", (batch_key,)).fetchone()
+        return self._row_to_commit(row) if row is not None else None
+
+    def iter_commits(self, include_retracted: bool = False, min_version: int | None = None) -> Iterator[CommitRecord]:
+        """Stream commit rows in version order without materialising the whole ledger."""
+        clauses = []
+        params: list[object] = []
+        if not include_retracted:
+            clauses.append("status = 'committed'")
+        if min_version is not None:
+            clauses.append("spec_version > ?")
+            params.append(min_version)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM journal_commits{where} ORDER BY spec_version ASC, batch_key ASC;"
+        for row in self._conn.execute(sql, params):
+            yield self._row_to_commit(row)
+
+    def earliest_retracted_version(self) -> int | None:
+        """Minimum spec_version among retracted batches (index-only, never decodes fragments)."""
+        row = self._conn.execute("SELECT MIN(spec_version) FROM journal_commits WHERE status = 'retracted';").fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else None
+
+    def list_checkpoint_versions(self) -> Tuple[int, ...]:
+        """All checkpoint version numbers in ascending order without decoding model/shard JSON."""
+        return tuple(int(r[0]) for r in self._conn.execute("SELECT spec_version FROM quench_specs ORDER BY spec_version ASC;"))
 
     def list_crack_holds(self, active_only: bool = True) -> Tuple[Dict[str, object], ...]:
         sql = (
@@ -220,6 +253,10 @@ class QuenchWalStoreService:
             if existing is not None:
                 if str(existing["payload_sha256"]) != payload_sha256:
                     raise IdempotencyConflictError(f"batch_key '{batch_key}' payload digest conflict")
+                if str(existing["status"]) == "retracted":
+                    raise RetractedBatchReplayError(
+                        f"batch_key '{batch_key}' was retracted; re-submission must use a new batch_key"
+                    )
                 cp_row = cur.execute("SELECT * FROM quench_specs WHERE spec_version = ?;", (int(existing["spec_version"]),)).fetchone()
                 hold_cnt = int(cur.execute("SELECT COUNT(*) FROM crack_holds WHERE batch_key = ?;", (batch_key,)).fetchone()[0])
                 cur.execute("COMMIT;")
@@ -293,20 +330,62 @@ class QuenchWalStoreService:
             cur.execute("ROLLBACK;")
             raise
 
+    def _lineage(self, cur: sqlite3.Cursor, start_version: int) -> Tuple[int, ...]:
+        """Walk effective ancestry from ``start_version`` back to the root checkpoint.
+
+        A rollback checkpoint's effective ancestry continues from the version it restored (its
+        ``target_rollback_version``) rather than the discarded branch it was forked off via
+        ``parent_version``; discarding branches keeps them out of the rollback-target set.
+        """
+        chain = []
+        seen = set()
+        cursor_ver: int | None = start_version
+        while cursor_ver is not None and cursor_ver not in seen:
+            row = cur.execute(
+                "SELECT parent_version, event_kind, target_rollback_version FROM quench_specs WHERE spec_version = ?;",
+                (cursor_ver,),
+            ).fetchone()
+            if row is None:
+                break
+            chain.append(cursor_ver)
+            seen.add(cursor_ver)
+            if str(row["event_kind"]) == "rollback" and row["target_rollback_version"] is not None:
+                nxt = int(row["target_rollback_version"])
+            else:
+                nxt = int(row["parent_version"])
+            cursor_ver = nxt if nxt >= 1 and nxt != cursor_ver else None
+        return tuple(chain)
+
     def rollback_to_version(
         self,
         target_version: int,
         expected_spec_version: int,
         reason: str = "operator spec rollback",
+        recomputed_model: InductorModelState | None = None,
+        recomputed_digest: CoilShardDigest | Mapping[str, object] | None = None,
     ) -> RollbackReceipt:
-        """Roll back active checkpoint to target_version using a fresh monotonic fence version."""
+        """Roll back active checkpoint to target_version using a fresh monotonic fence version.
+
+        The target must be a strict ancestor of the active checkpoint on the current lineage; discarded
+        branches, self-rollback and future versions are rejected.  After the fence advances, any crack
+        hold that no longer belongs to a surviving committed batch is superseded so the active alert set
+        returns to the clean baseline of the restored checkpoint.
+        """
         cur = self._conn.cursor()
         cur.execute("BEGIN IMMEDIATE;")
         try:
             active_ver, next_ver = self._require_expected_version(cur, expected_spec_version, "rollback")
             target_row = cur.execute("SELECT * FROM quench_specs WHERE spec_version = ?;", (target_version,)).fetchone()
             if target_row is None:
-                raise LedgerError(f"target rollback spec_version {target_version} does not exist")
+                raise InvalidRollbackTargetError(f"target rollback spec_version {target_version} does not exist")
+            if target_version >= active_ver or target_version < 1:
+                raise InvalidRollbackTargetError(
+                    f"target rollback spec_version {target_version} must be a strict ancestor of active {active_ver}"
+                )
+            if target_version not in self._lineage(cur, active_ver):
+                raise InvalidRollbackTargetError(
+                    f"target rollback spec_version {target_version} is not on the active lineage of {active_ver}"
+                )
 
             inv_rows = cur.execute(
                 "SELECT batch_key FROM journal_commits WHERE spec_version > ? AND status = 'committed' ORDER BY spec_version ASC;",
@@ -315,15 +394,26 @@ class QuenchWalStoreService:
             invalidated = tuple(str(r["batch_key"]) for r in inv_rows)
             now_ms = _now_ms()
             target_model = InductorModelState.from_dict(json.loads(target_row["model_json"]))
-            restored_model = InductorModelState(next_ver, target_model.step_count, target_model.weights, target_model.bias_mm)
-            restored_digest = json.loads(target_row["shard_digest_json"])
+            base_model = recomputed_model if recomputed_model is not None else target_model
+            restored_model = InductorModelState(next_ver, base_model.step_count, base_model.weights, base_model.bias_mm)
+            if recomputed_digest is not None:
+                restored_digest = _digest_to_dict(recomputed_digest)
+            else:
+                restored_digest = json.loads(target_row["shard_digest_json"])
             restored_digest["spec_version"] = next_ver
             if invalidated:
                 cur.execute(
                     "UPDATE journal_commits SET status = 'retracted', retracted_at_ms = ? WHERE spec_version > ? AND status = 'committed';",
                     (now_ms, target_version),
                 )
-                cur.execute("UPDATE crack_holds SET status = 'superseded' WHERE spec_version > ?;", (target_version,))
+            # A hold may stay active only while its batch remains committed at or below the target.
+            # This cleans holds orphaned by discarded branches as well as by the batches just invalidated.
+            cur.execute(
+                "UPDATE crack_holds SET status = 'superseded' WHERE status = 'active' AND batch_key NOT IN ("
+                "SELECT batch_key FROM journal_commits WHERE status = 'committed' AND spec_version <= ?"
+                ");",
+                (target_version,),
+            )
             new_cp = self._insert_spec(cur, next_ver, active_ver, "rollback", target_version, restored_model, restored_digest, now_ms, reason)
             cur.execute("COMMIT;")
             return RollbackReceipt(active_ver, target_version, next_ver, invalidated, new_cp)

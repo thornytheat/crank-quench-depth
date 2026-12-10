@@ -129,6 +129,37 @@ class TestApiAndCli(unittest.TestCase):
         self.assertEqual(parsed["command"], "demo")
         self.assertTrue(parsed["parity_passed"])
 
+    def test_router_rejects_retracted_replay_and_invalid_rollback_targets(self) -> None:
+        cutoff = 1_700_000_500_000
+        engine = QuenchAlignmentEngine(db_path=":memory:")
+        router = QuenchRequestRouter(engine)
+        try:
+            recs = [r.to_dict() for r in generate_synthetic_crank_scans(count=5, cycle_cutoff_ms=cutoff, seed=4)]
+            payload = {"batch_key": "api-lot-a", "cycle_cutoff_ms": cutoff, "expected_spec_version": 1, "records": recs}
+            self.assertEqual(router.dispatch("POST", "/api/v1/quench/commit", payload)[0], 201)
+
+            code_ret, _ = router.dispatch("POST", "/api/v1/quench/retract", {"batch_key": "api-lot-a", "expected_spec_version": 2})
+            self.assertEqual(code_ret, 200)
+            active = engine.active_spec_version
+
+            # A retracted batch replayed with the same payload must conflict, not report stale success.
+            code_replay, body_replay = router.dispatch(
+                "POST", "/api/v1/quench/commit", {**payload, "expected_spec_version": active}
+            )
+            self.assertEqual(code_replay, 409)
+            self.assertEqual(body_replay["error"], "RetractedBatchReplayError")
+
+            # Self/future rollback targets conflict as well.
+            for target in (active, 999):
+                code_rb, body_rb = router.dispatch(
+                    "POST", "/api/v1/quench/rollback",
+                    {"target_version": target, "expected_spec_version": active},
+                )
+                self.assertEqual(code_rb, 409)
+                self.assertEqual(body_rb["error"], "InvalidRollbackTargetError")
+        finally:
+            engine.close()
+
     def test_cli_bench_outputs_throughput_p95_and_memory(self) -> None:
         report = run_bench_command(items=20, batches=2)
         self.assertEqual(report["command"], "bench")

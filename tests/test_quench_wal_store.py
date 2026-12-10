@@ -14,10 +14,20 @@ from crank_quench_depth.inductor_grad_acc.contracts import InductorModelState, S
 from crank_quench_depth.pipeline import QuenchAlignmentEngine
 from crank_quench_depth.quench_wal_store import (
     IdempotencyConflictError,
+    InvalidRollbackTargetError,
     LedgerError,
     OptimisticLockError,
     QuenchWalStoreService,
+    RetractedBatchReplayError,
 )
+
+
+def _hot_raw_records(crankshaft_id: str, seed: int, spec_version: int) -> list:
+    """Synthetic lot with one overheat/gradient-shock journal that the gate must quarantine."""
+    rows = [r.to_dict() for r in generate_synthetic_crank_scans(4, crankshaft_id, 1_700_000_500_000, seed=seed, spec_version=spec_version)]
+    rows[0]["pyro_temp_c"] = 1100.0
+    rows[0]["thermal_grad_c_mm"] = 500.0
+    return rows
 
 
 def _digest(ver: int, depth: float) -> dict:
@@ -219,10 +229,147 @@ class TestQuenchWalStore(unittest.TestCase):
         try:
             with self.assertRaises(LedgerError):
                 store.retract_commit("missing", 1, InductorModelState(), _digest(1, 0.0))
-            with self.assertRaises(LedgerError):
+            with self.assertRaises(InvalidRollbackTargetError):
                 store.rollback_to_version(target_version=99, expected_spec_version=1)
         finally:
             store.close()
+
+    # --------------------------------------------------------------- regression: retraction cleanup
+
+    def test_retraction_restores_clean_model_and_digest_baseline(self) -> None:
+        cutoff = 1_700_000_500_000
+        baseline = QuenchAlignmentEngine(db_path=":memory:")
+        try:
+            baseline.commit_batch("lot-a", generate_synthetic_crank_scans(5, "LOT-A", cutoff, seed=1, spec_version=1), cutoff, expected_spec_version=1)
+            clean_cp = baseline.wal_store.get_active_checkpoint()
+        finally:
+            baseline.close()
+
+        engine = QuenchAlignmentEngine(db_path=":memory:")
+        try:
+            engine.commit_batch("lot-a", generate_synthetic_crank_scans(5, "LOT-A", cutoff, seed=1, spec_version=1), cutoff, expected_spec_version=1)
+            engine.commit_batch("lot-b", generate_synthetic_crank_scans(5, "LOT-B", cutoff, seed=2, spec_version=2), cutoff, expected_spec_version=2)
+            result = engine.retract_batch("lot-b", expected_spec_version=3)
+            self.assertEqual(result["new_spec_version"], 4)
+
+            retracted_cp = engine.wal_store.get_active_checkpoint()
+            # Weights must drop the retracted batch's gradient contribution entirely.
+            self.assertEqual(retracted_cp.model_state.step_count, clean_cp.model_state.step_count)
+            self.assertEqual(retracted_cp.model_state.weights, clean_cp.model_state.weights)
+            self.assertEqual(retracted_cp.model_state.bias_mm, clean_cp.model_state.bias_mm)
+            # Shard reduction must match the never-committed batch baseline.
+            self.assertEqual(retracted_cp.shard_digest["total_active"], clean_cp.shard_digest["total_active"])
+            self.assertEqual(retracted_cp.shard_digest["global_mean_depth_mm"], clean_cp.shard_digest["global_mean_depth_mm"])
+            self.assertEqual(retracted_cp.shard_digest["zone_means_mm"], clean_cp.shard_digest["zone_means_mm"])
+
+            # Live services agree with the checkpoint.
+            self.assertEqual(engine.accumulator_service.model_state.weights, clean_cp.model_state.weights)
+            self.assertEqual(engine.merger_service.snapshot().digest.total_active, clean_cp.shard_digest["total_active"])
+        finally:
+            engine.close()
+
+    def test_crack_holds_return_to_clean_baseline_after_retract_and_rollback(self) -> None:
+        cutoff = 1_700_000_500_000
+        engine = QuenchAlignmentEngine(db_path=":memory:")
+        try:
+            engine.commit_batch("good-a", generate_synthetic_crank_scans(4, "GOOD-A", cutoff, seed=1, spec_version=1), cutoff, expected_spec_version=1)
+            actor = engine.commit_raw_batch("hot-b", _hot_raw_records("HOT-B", 2, 2), cutoff, expected_spec_version=2)
+            self.assertEqual(actor["crack_gate"]["quarantined_count"], 1)
+            self.assertEqual([h["batch_key"] for h in engine.wal_store.list_crack_holds(active_only=True)], ["hot-b"])
+
+            # Retracting the offending batch clears its live crack alert.
+            ret = engine.retract_batch("hot-b", expected_spec_version=3)
+            self.assertEqual(ret["new_spec_version"], 4)
+            self.assertEqual(engine.wal_store.list_crack_holds(active_only=True), ())
+            self.assertEqual(len(engine.wal_store.list_crack_holds(active_only=False)), 1)
+        finally:
+            engine.close()
+
+        engine = QuenchAlignmentEngine(db_path=":memory:")
+        try:
+            engine.commit_batch("good-a", generate_synthetic_crank_scans(4, "GOOD-A", cutoff, seed=1, spec_version=1), cutoff, expected_spec_version=1)
+            engine.commit_raw_batch("hot-b", _hot_raw_records("HOT-B", 2, 2), cutoff, expected_spec_version=2)
+            engine.commit_batch("good-c", generate_synthetic_crank_scans(4, "GOOD-C", cutoff, seed=3, spec_version=3), cutoff, expected_spec_version=3)
+            self.assertEqual([h["batch_key"] for h in engine.wal_store.list_crack_holds(active_only=True)], ["hot-b"])
+
+            rolled = engine.rollback_spec(target_version=2, expected_spec_version=4)
+            self.assertEqual(rolled["new_spec_version"], 5)
+            self.assertEqual(sorted(rolled["invalidated_batch_keys"]), ["good-c", "hot-b"])
+            # Rolled-back hot batch must not leave an active alert behind.
+            self.assertEqual(engine.wal_store.list_crack_holds(active_only=True), ())
+            self.assertEqual(engine.merger_service.snapshot().total_active, 4)
+        finally:
+            engine.close()
+
+    # ------------------------------------------------------------------- regression: stale replays
+
+    def test_retracted_batch_replay_is_rejected(self) -> None:
+        cutoff = 1_700_000_500_000
+        engine = QuenchAlignmentEngine(db_path=":memory:")
+        try:
+            engine.commit_batch("lot-a", generate_synthetic_crank_scans(4, "LOT-A", cutoff, seed=1, spec_version=1), cutoff, expected_spec_version=1)
+            engine.commit_batch("lot-b", generate_synthetic_crank_scans(4, "LOT-B", cutoff, seed=2, spec_version=2), cutoff, expected_spec_version=2)
+            engine.retract_batch("lot-b", expected_spec_version=3)
+
+            with self.assertRaises(RetractedBatchReplayError):
+                engine.commit_batch(
+                    "lot-b", generate_synthetic_crank_scans(4, "LOT-B", cutoff, seed=2, spec_version=2),
+                    cutoff, expected_spec_version=4,
+                )
+            # Payload conflict on a live batch still surfaces as idempotency conflict.
+            with self.assertRaises(IdempotencyConflictError):
+                engine.commit_batch(
+                    "lot-a", generate_synthetic_crank_scans(4, "LOT-A", cutoff, seed=99, spec_version=4),
+                    cutoff, expected_spec_version=4,
+                )
+        finally:
+            engine.close()
+
+    def test_rollback_rejects_self_future_and_discarded_branch_targets(self) -> None:
+        cutoff = 1_700_000_500_000
+        engine = QuenchAlignmentEngine(db_path=":memory:")
+        try:
+            engine.commit_batch("lot-a", generate_synthetic_crank_scans(4, "LOT-A", cutoff, seed=1, spec_version=1), cutoff, expected_spec_version=1)
+            engine.commit_batch("lot-b", generate_synthetic_crank_scans(4, "LOT-B", cutoff, seed=2, spec_version=2), cutoff, expected_spec_version=2)
+            engine.commit_batch("lot-c", generate_synthetic_crank_scans(4, "LOT-C", cutoff, seed=3, spec_version=3), cutoff, expected_spec_version=3)
+
+            with self.assertRaises(InvalidRollbackTargetError):
+                engine.rollback_spec(target_version=4, expected_spec_version=4)  # self
+            with self.assertRaises(InvalidRollbackTargetError):
+                engine.rollback_spec(target_version=99, expected_spec_version=4)  # future/unknown
+
+            # Fork off v2, discarding the v3..v4 branch.
+            engine.rollback_spec(target_version=2, expected_spec_version=4)
+            engine.commit_batch("lot-d", generate_synthetic_crank_scans(4, "LOT-D", cutoff, seed=4, spec_version=5), cutoff, expected_spec_version=5)
+
+            for discarded in (3, 4):
+                with self.assertRaises(InvalidRollbackTargetError):
+                    engine.rollback_spec(target_version=discarded, expected_spec_version=6)
+            # A clean checkpoint on the current lineage remains a valid target.
+            ok = engine.rollback_spec(target_version=5, expected_spec_version=6)
+            self.assertEqual(ok["new_spec_version"], 7)
+            self.assertEqual(ok["invalidated_batch_keys"], ["lot-d"])
+        finally:
+            engine.close()
+
+    def test_rollback_rejects_checkpoint_contaminated_by_retraction(self) -> None:
+        cutoff = 1_700_000_500_000
+        engine = QuenchAlignmentEngine(db_path=":memory:")
+        try:
+            engine.commit_batch("lot-a", generate_synthetic_crank_scans(4, "LOT-A", cutoff, seed=1, spec_version=1), cutoff, expected_spec_version=1)
+            engine.commit_batch("lot-b", generate_synthetic_crank_scans(4, "LOT-B", cutoff, seed=2, spec_version=2), cutoff, expected_spec_version=2)
+            engine.retract_batch("lot-b", expected_spec_version=3)  # v4 is clean = A only
+            engine.commit_batch("lot-c", generate_synthetic_crank_scans(4, "LOT-C", cutoff, seed=3, spec_version=4), cutoff, expected_spec_version=4)  # v5
+
+            # v3 (A+B) is an ancestor, but its stored model still embeds the retracted B gradient.
+            with self.assertRaises(InvalidRollbackTargetError):
+                engine.rollback_spec(target_version=3, expected_spec_version=5)
+            # Rolling back to the clean retraction checkpoint (v4) is allowed.
+            ok = engine.rollback_spec(target_version=4, expected_spec_version=5)
+            self.assertEqual(ok["new_spec_version"], 6)
+            self.assertEqual(ok["invalidated_batch_keys"], ["lot-c"])
+        finally:
+            engine.close()
 
 
 if __name__ == "__main__":
